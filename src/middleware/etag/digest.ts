@@ -15,17 +15,31 @@ const mergeBuffers = (
 
 const CHUNK_SIZE = 256 * 1024
 
+export const MAX_DIGEST_SIZE = 1024 * 1024
+
+type DigestLimit = number | { maxBytes?: number; maxSize?: number }
+
+const resolveDigestLimit = (limit: DigestLimit): number => {
+  if (typeof limit === 'number') {
+    return limit
+  }
+  return limit.maxBytes ?? limit.maxSize ?? MAX_DIGEST_SIZE
+}
+
 export const generateDigest = async (
   stream: ReadableStream<Uint8Array<ArrayBuffer>> | null,
-  generator: (body: Uint8Array<ArrayBuffer>) => ArrayBuffer | Promise<ArrayBuffer>
+  generator: (body: Uint8Array<ArrayBuffer>) => ArrayBuffer | Promise<ArrayBuffer>,
+  limit: DigestLimit = MAX_DIGEST_SIZE
 ): Promise<string | null> => {
   if (!stream) {
     return null
   }
 
+  const maxBytes = resolveDigestLimit(limit)
   let result: ArrayBuffer | undefined = undefined
   let chunk: Uint8Array<ArrayBuffer> | undefined
   let chunkLength = 0
+  let totalLength = 0
 
   const digest = async (body: Uint8Array<ArrayBuffer>) => {
     result = await generator(mergeBuffers(result, body))
@@ -36,6 +50,14 @@ export const generateDigest = async (
     const { value, done } = await reader.read()
     if (done) {
       break
+    }
+
+    totalLength += value.byteLength
+    if (totalLength > maxBytes) {
+      // Do not await cancellation because a cloned stream's cancellation can
+      // wait for the original stream to finish.
+      void reader.cancel().catch(() => {})
+      return null
     }
 
     let offset = 0

@@ -117,7 +117,9 @@ describe('Etag Middleware', () => {
             controller.enqueue(new Uint8Array([2]))
             controller.close()
           },
-        })
+        }),
+        200,
+        { 'Content-Length': '2' }
       )
     })
     app.get('/etag/rs2', (c) => {
@@ -128,7 +130,9 @@ describe('Etag Middleware', () => {
             controller.enqueue(new Uint8Array([3]))
             controller.close()
           },
-        })
+        }),
+        200,
+        { 'Content-Length': '2' }
       )
     })
 
@@ -149,7 +153,9 @@ describe('Etag Middleware', () => {
             controller.enqueue(body)
             controller.close()
           },
-        })
+        }),
+        200,
+        { 'Content-Length': String(body.byteLength) }
       )
     })
     app.get('/etag/rs2', (c) => {
@@ -161,7 +167,9 @@ describe('Etag Middleware', () => {
             controller.enqueue(body.slice(32_769))
             controller.close()
           },
-        })
+        }),
+        200,
+        { 'Content-Length': String(body.byteLength) }
       )
     })
 
@@ -170,6 +178,64 @@ describe('Etag Middleware', () => {
     const expected = '"550563e0460b33a3540278a8446a70bb96eb5172"'
     expect(res1.headers.get('ETag')).toBe(expected)
     expect(res2.headers.get('ETag')).toBe(expected)
+  })
+
+  it('Should not wait for an open event stream before sending response headers', async () => {
+    const app = new Hono()
+    app.use('/etag/*', etag())
+    app.get('/etag/events', (c) =>
+      c.body(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: hello\n\n'))
+          },
+        }),
+        200,
+        { 'Content-Type': 'text/event-stream' }
+      )
+    )
+
+    const start = performance.now()
+    const res = await app.request('http://localhost/etag/events')
+    const elapsed = performance.now() - start
+
+    expect(elapsed).toBeLessThan(100)
+    expect(res.status).toBe(200)
+    expect(res.headers.get('Content-Type')).toContain('text/event-stream')
+    expect(res.headers.get('ETag')).toBeNull()
+  })
+
+  it('Should not read a stream without a known length', async () => {
+    const app = new Hono()
+    app.use('/etag/*', etag())
+    app.get('/etag/no-length', (c) =>
+      c.body(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('streamed'))
+          },
+        })
+      )
+    )
+
+    const start = performance.now()
+    const res = await app.request('http://localhost/etag/no-length')
+    const elapsed = performance.now() - start
+
+    expect(elapsed).toBeLessThan(100)
+    expect(res.status).toBe(200)
+    expect(res.headers.get('ETag')).toBeNull()
+  })
+
+  it('Should not generate an etag for responses larger than the digest limit', async () => {
+    const app = new Hono()
+    app.use('/etag/*', etag())
+    const body = createPatternedBody(2 * 1024 * 1024)
+    app.get('/etag/large', (c) => c.body(body))
+
+    const res = await app.request('http://localhost/etag/large')
+    expect(res.headers.get('ETag')).toBeNull()
+    expect((await res.arrayBuffer()).byteLength).toBe(body.byteLength)
   })
 
   it('Should preserve the SHA-1 digest for bodies up to 256 KiB', async () => {

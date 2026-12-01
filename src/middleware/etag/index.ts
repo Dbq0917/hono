@@ -4,7 +4,8 @@
  */
 
 import type { MiddlewareHandler } from '../../types'
-import { generateDigest } from './digest'
+import { getResponseBodyLength } from '../../utils/response'
+import { MAX_DIGEST_SIZE, generateDigest } from './digest'
 
 type ETagOptions = {
   retainedHeaders?: string[]
@@ -28,6 +29,26 @@ export const RETAINED_304_HEADERS = [
 ]
 
 const stripWeak = (tag: string) => tag.replace(/^W\//, '')
+
+const isEventStream = (res: Response): boolean => {
+  const contentType = res.headers.get('Content-Type')
+  return contentType !== null && /^\s*text\/event-stream(?:\s*;|$)/i.test(contentType)
+}
+
+const shouldGenerateDigest = (res: Response): boolean => {
+  if (!res.body || isEventStream(res) || res.headers.has('Transfer-Encoding')) {
+    return false
+  }
+
+  const contentLength = res.headers.get('Content-Length')
+  if (contentLength !== null) {
+    const length = Number(contentLength)
+    return Number.isFinite(length) && length >= 0 && length <= MAX_DIGEST_SIZE
+  }
+
+  const knownLength = getResponseBodyLength(res)
+  return knownLength !== undefined && knownLength <= MAX_DIGEST_SIZE
+}
 
 function etagMatches(etag: string, ifNoneMatch: string | null) {
   const expected = stripWeak(etag)
@@ -98,13 +119,14 @@ export const etag = (options?: ETagOptions): MiddlewareHandler => {
     let etag = res.headers.get('ETag')
 
     if (!etag) {
-      if (!generator) {
+      if (!generator || !shouldGenerateDigest(res)) {
         return
       }
       const hash = await generateDigest(
         // This type casing avoids the type error for `deno publish`
         res.clone().body as ReadableStream<Uint8Array<ArrayBuffer>>,
-        generator
+        generator,
+        MAX_DIGEST_SIZE
       )
       if (hash === null) {
         return

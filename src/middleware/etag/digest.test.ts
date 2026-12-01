@@ -18,4 +18,22 @@ describe('generateDigest', () => {
 
     expect(digest).toBe('7cd188ef3a9ea7fa0ee9c62c168709695460f5c0')
   })
+
+  it('Should abandon the digest and cancel the stream when the body exceeds the limit', async () => {
+    let cancelled = false
+    let pullCount = 0
+    const stream = new ReadableStream({
+      pull(controller) {
+        controller.enqueue(new Uint8Array([pullCount++]))
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+
+    const digest = await generateDigest(stream, (body) => crypto.subtle.digest('SHA-1', body), 2)
+
+    expect(digest).toBeNull()
+    expect(cancelled).toBe(true)
+  })
 })

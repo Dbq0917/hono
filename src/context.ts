@@ -13,6 +13,7 @@ import type { ResponseHeader } from './utils/headers'
 import { HtmlEscapedCallbackPhase, resolveCallback } from './utils/html'
 import type { ContentfulStatusCode, RedirectStatusCode, StatusCode } from './utils/http-status'
 import type { BaseMime } from './utils/mime'
+import { getResponseBodyLength, setResponseBodyLength } from './utils/response'
 import type { InvalidJSONValue, IsAny, JSONParsed, JSONValue } from './utils/types'
 
 type HeaderRecord =
@@ -288,7 +289,21 @@ const setDefaultContentType = (contentType: string, headers?: HeaderRecord): Hea
 const createResponseInstance = (
   body?: BodyInit | null | undefined,
   init?: globalThis.ResponseInit
-): Response => new Response(body, init)
+): Response => {
+  const response = new Response(body, init)
+  const bodyLength =
+    typeof body === 'string'
+      ? body.length
+      : body instanceof ArrayBuffer || ArrayBuffer.isView(body)
+        ? body.byteLength
+        : typeof Blob !== 'undefined' && body instanceof Blob
+          ? body.size
+          : undefined
+  if (bodyLength !== undefined) {
+    setResponseBodyLength(response, bodyLength)
+  }
+  return response
+}
 
 export class Context<
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -413,7 +428,11 @@ export class Context<
    */
   set res(_res: Response | undefined) {
     if (this.#res && _res) {
+      const bodyLength = getResponseBodyLength(_res)
       _res = createResponseInstance(_res.body, _res)
+      if (bodyLength !== undefined) {
+        setResponseBodyLength(_res, bodyLength)
+      }
       for (const [k, v] of this.#res.headers.entries()) {
         if (k === 'content-type') {
           continue
@@ -703,7 +722,7 @@ export class Context<
     headers?: HeaderRecord
   ): ReturnType<TextRespond> => {
     return !this.#preparedHeaders && !this.#status && !arg && !headers && !this.finalized
-      ? (new Response(text) as ReturnType<TextRespond>)
+      ? (createResponseInstance(text) as ReturnType<TextRespond>)
       : (this.#newResponse(
           text,
           arg,
