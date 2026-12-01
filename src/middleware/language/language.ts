@@ -237,11 +237,111 @@ function cacheLanguage(c: Context, language: string, options: DetectorOptions): 
   }
 }
 
+const CONTENT_LANGUAGE_HEADER = 'Content-Language'
+const VARY_HEADER = 'Vary'
+
+/** RFC 9110 token characters, used to validate a request header field name */
+const TOKEN_REGEXP = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+
+/**
+ * Detectors that represent an explicit language choice made in the URL.
+ * Only those choices are persisted in the language cookie.
+ */
+const EXPLICIT_SELECTION_DETECTORS: readonly DetectorType[] = ['path', 'querystring']
+
+const isExplicitLanguageSelection = (source: DetectorType): boolean =>
+  EXPLICIT_SELECTION_DETECTORS.includes(source)
+
+/**
+ * Merge directives into a `Vary` header value. Directives already present on
+ * the response (for example ones written by the application or another
+ * middleware such as Compress) are preserved. Field names are
+ * case-insensitive (RFC 9110), so de-duplication is case-insensitive while
+ * the first spelling is kept. A wildcard `*` dominates every other directive.
+ */
+function mergeVaryHeader(headers: Headers, directives: string[]): void {
+  const merged: string[] = []
+  const seen = new Set<string>()
+
+  const addDirective = (directive: string): void => {
+    const token = directive.trim()
+    if (!token || merged[0] === '*') {
+      return
+    }
+    if (token === '*') {
+      merged.length = 0
+      seen.clear()
+      merged.push('*')
+      seen.add('*')
+      return
+    }
+    const key = token.toLowerCase()
+    if (seen.has(key)) {
+      return
+    }
+    seen.add(key)
+    merged.push(token)
+  }
+
+  for (const directive of (headers.get(VARY_HEADER) ?? '').split(',')) {
+    addDirective(directive)
+  }
+  for (const directive of directives) {
+    addDirective(directive)
+  }
+
+  if (merged.length > 0) {
+    headers.set(VARY_HEADER, merged.join(', '))
+  }
+}
+
+/**
+ * Request headers that participated in language negotiation and must be
+ * advertised through `Vary` so shared caches (CDNs) keep language variants
+ * separate. Path segments and query parameters are part of the URL and already
+ * distinguish cache keys, so they need no `Vary` directive.
+ */
+function getLanguageVaryDirectives(options: DetectorOptions): string[] {
+  const directives: string[] = []
+  for (const detectorName of options.order) {
+    if (detectorName === 'header') {
+      const headerKey = options.lookupFromHeaderKey.trim()
+      if (!TOKEN_REGEXP.test(headerKey)) {
+        directives.push('Accept-Language')
+      } else if (headerKey.toLowerCase() === 'accept-language') {
+        // Use the canonical field-name spelling so Vary reads as the standard
+        // language negotiation directive regardless of the configured casing.
+        directives.push('Accept-Language')
+      } else {
+        directives.push(headerKey)
+      }
+    }
+  }
+  return directives
+}
+
+/**
+ * Make the negotiated language visible to clients and shared caches.
+ * `Content-Language` carries the resolved language and `Vary` declares the
+ * negotiation dimensions. Headers the application already wrote are merged
+ * with rather than overwritten.
+ */
+function exposeLanguageHeaders(c: Context, options: DetectorOptions, language: string): void {
+  const headers = c.res.headers
+
+  if (!headers.has(CONTENT_LANGUAGE_HEADER)) {
+    headers.set(CONTENT_LANGUAGE_HEADER, language)
+  }
+
+  mergeVaryHeader(headers, getLanguageVaryDirectives(options))
+}
+
 /**
  * Detect language from request
  */
 const detectLanguage = (c: Context, options: DetectorOptions): string => {
   let detectedLang: string | undefined
+  let detectedSource: DetectorType | undefined
 
   for (const detectorName of options.order) {
     const detector = detectors[detectorName]
@@ -249,6 +349,7 @@ const detectLanguage = (c: Context, options: DetectorOptions): string => {
     try {
       detectedLang = detector(c, options)
       if (detectedLang) {
+        detectedSource = detectorName
         if (options.debug) {
           console.log(`Language detected from ${detectorName}: ${detectedLang}`)
         }
@@ -264,7 +365,17 @@ const detectLanguage = (c: Context, options: DetectorOptions): string => {
 
   const finalLang = detectedLang || options.fallbackLanguage
 
-  if (detectedLang && options.caches) {
+  // The cookie persists an explicit visitor choice expressed through the URL
+  // (a language path segment or a query parameter). A language negotiated from
+  // Accept-Language or read from an existing cookie is scoped to this request:
+  // emitting Set-Cookie on that shared response could let a CDN cache and
+  // replay one visitor's language to other users.
+  if (
+    detectedLang &&
+    detectedSource &&
+    isExplicitLanguageSelection(detectedSource) &&
+    options.caches
+  ) {
     cacheLanguage(c, finalLang, options)
   }
 
@@ -293,6 +404,15 @@ const detectLanguage = (c: Context, options: DetectorOptions): string => {
  *   return c.text(`Current language: ${lang}`)
  * })
  * ```
+ *
+ * The resolved language is also exposed on the response as
+ * `Content-Language`, and `Vary` is merged with the negotiation request
+ * headers (for example `Accept-Language`) so shared caches such as CDNs can
+ * keep language variants separate. Headers already set by the application are
+ * preserved. The `language` cookie is only written when the language was
+ * explicitly selected through a path segment or a query parameter; languages
+ * negotiated from `Accept-Language` or an existing cookie do not set it, so
+ * public responses are not polluted with a per-visitor cookie.
  */
 export const languageDetector = (userOptions: Partial<DetectorOptions>): MiddlewareHandler => {
   const options: DetectorOptions = {
@@ -310,5 +430,6 @@ export const languageDetector = (userOptions: Partial<DetectorOptions>): Middlew
     const lang = detectLanguage(ctx, options)
     ctx.set('language', lang)
     await next()
+    exposeLanguageHeaders(ctx, options, lang)
   }
 }

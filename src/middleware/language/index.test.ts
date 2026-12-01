@@ -1,6 +1,8 @@
 import { languageDetector } from '.'
+import type { Context } from '../../context'
 import { Hono } from '../../hono'
 import { DEFAULT_OPTIONS, detectors, normalizeLanguage } from './language'
+import type { DetectorOptions } from './language'
 
 describe('languageDetector', () => {
   const createTestApp = (options = {}) => {
@@ -9,6 +11,26 @@ describe('languageDetector', () => {
     app.use('/*', languageDetector(options))
 
     app.get('/*', (c) => c.text(c.get('language')))
+
+    return app
+  }
+
+  const createCdnTestApp = (
+    options: Partial<DetectorOptions> = {},
+    handler?: (c: Context) => Response
+  ) => {
+    const app = new Hono()
+
+    app.use(
+      '/*',
+      languageDetector({
+        supportedLanguages: ['en', 'ja'],
+        fallbackLanguage: 'en',
+        ...options,
+      })
+    )
+
+    app.get('/*', (c) => (handler ? handler(c) : c.text(c.get('language'))))
 
     return app
   }
@@ -547,6 +569,166 @@ describe('languageDetector', () => {
       expect(consoleErrorSpy).not.toHaveBeenCalled()
 
       consoleErrorSpy.mockRestore()
+    })
+  })
+
+  describe('Response Headers for CDN Caching', () => {
+    it('should reproduce the CDN incident: an Accept-Language homepage request exposes language and Vary without a cookie', async () => {
+      const app = createCdnTestApp()
+
+      const res = await app.request('/', {
+        headers: { 'Accept-Language': 'ja' },
+      })
+
+      expect(await res.text()).toBe('ja')
+      expect(res.headers.get('Content-Language')).toBe('ja')
+      expect(res.headers.get('Vary')).toContain('Accept-Language')
+      expect(res.headers.get('set-cookie')).toBeNull()
+    })
+
+    it('should set exactly Accept-Language Vary when the header detector is the only strategy', async () => {
+      const app = createCdnTestApp({ order: ['header'] })
+
+      const res = await app.request('/', {
+        headers: { 'Accept-Language': 'ja-JP' },
+      })
+
+      expect(await res.text()).toBe('ja')
+      expect(res.headers.get('Content-Language')).toBe('ja')
+      expect(res.headers.get('Vary')).toBe('Accept-Language')
+      expect(res.headers.get('set-cookie')).toBeNull()
+    })
+
+    it('should keep different language variants separate for the same URL', async () => {
+      const app = createCdnTestApp()
+
+      const japanese = await app.request('/', {
+        headers: { 'Accept-Language': 'ja' },
+      })
+      const english = await app.request('/', {
+        headers: { 'Accept-Language': 'en-US,en;q=0.9' },
+      })
+
+      expect(japanese.headers.get('Content-Language')).toBe('ja')
+      expect(english.headers.get('Content-Language')).toBe('en')
+      expect(japanese.headers.get('Vary')).toContain('Accept-Language')
+      expect(english.headers.get('Vary')).toContain('Accept-Language')
+      expect(japanese.headers.get('set-cookie')).toBeNull()
+      expect(english.headers.get('set-cookie')).toBeNull()
+    })
+
+    it('should merge Vary with directives written by the handler via c.header', async () => {
+      const app = createCdnTestApp({}, (c) => {
+        c.header('Vary', 'Accept-Encoding')
+        return c.text(c.get('language'))
+      })
+
+      const res = await app.request('/', {
+        headers: { 'Accept-Language': 'ja' },
+      })
+
+      expect(res.headers.get('Vary')).toBe('Accept-Encoding, Accept-Language')
+    })
+
+    it('should merge Vary with directives passed through the response init', async () => {
+      const app = createCdnTestApp({}, (c) =>
+        c.text(c.get('language'), 200, { Vary: 'X-App-Vary' })
+      )
+
+      const res = await app.request('/', {
+        headers: { 'Accept-Language': 'ja' },
+      })
+
+      const vary = res.headers.get('Vary') ?? ''
+      expect(vary).toContain('X-App-Vary')
+      expect(vary).toContain('Accept-Language')
+    })
+
+    it('should de-duplicate Vary directives case-insensitively while keeping the application spelling', async () => {
+      const app = createCdnTestApp({}, (c) => {
+        c.header('Vary', 'accept-language')
+        return c.text(c.get('language'))
+      })
+
+      const res = await app.request('/', {
+        headers: { 'Accept-Language': 'ja' },
+      })
+
+      expect(res.headers.get('Vary')).toBe('accept-language')
+    })
+
+    it('should not overwrite a Content-Language header explicitly set by the application', async () => {
+      const app = createCdnTestApp({ supportedLanguages: ['en', 'ja', 'fr'] }, (c) => {
+        c.header('Content-Language', 'fr')
+        return c.text(c.get('language'))
+      })
+
+      const res = await app.request('/', {
+        headers: { 'Accept-Language': 'ja' },
+      })
+
+      expect(await res.text()).toBe('ja')
+      expect(res.headers.get('Content-Language')).toBe('fr')
+    })
+
+    it('should write the cookie when the language is explicitly selected via query string', async () => {
+      const app = createCdnTestApp()
+
+      const res = await app.request('/?lang=ja', {
+        headers: { 'Accept-Language': 'en' },
+      })
+
+      expect(await res.text()).toBe('ja')
+      expect(res.headers.get('Content-Language')).toBe('ja')
+      expect(res.headers.get('Vary')).toContain('Accept-Language')
+      expect(res.headers.get('set-cookie')).toContain('language=ja')
+    })
+
+    it('should write the cookie when the language is explicitly selected via a path segment', async () => {
+      const app = createCdnTestApp({ order: ['path'], lookupFromPathIndex: 0 })
+
+      const res = await app.request('/ja/home')
+
+      expect(await res.text()).toBe('ja')
+      expect(res.headers.get('Content-Language')).toBe('ja')
+      expect(res.headers.get('Vary')).toBeNull()
+      expect(res.headers.get('set-cookie')).toContain('language=ja')
+    })
+
+    it('should not rewrite the cookie when the language is resolved from an existing cookie', async () => {
+      const app = createCdnTestApp()
+
+      const res = await app.request('/', {
+        headers: { cookie: 'language=ja' },
+      })
+
+      expect(await res.text()).toBe('ja')
+      expect(res.headers.get('Content-Language')).toBe('ja')
+      expect(res.headers.get('set-cookie')).toBeNull()
+    })
+
+    it('should not duplicate Accept-Language when another middleware already appended it to Vary', async () => {
+      const app = new Hono()
+
+      app.use('/*', async (c, next) => {
+        c.header('Vary', 'Accept-Language', { append: true })
+        await next()
+      })
+      app.use(
+        '/*',
+        languageDetector({
+          supportedLanguages: ['en', 'ja'],
+          fallbackLanguage: 'en',
+        })
+      )
+      app.get('/*', (c) => c.text(c.get('language')))
+
+      const res = await app.request('/', {
+        headers: { 'Accept-Language': 'ja' },
+      })
+
+      expect(res.headers.get('Vary')).toBe('Accept-Language')
+      expect(res.headers.get('set-cookie')).toBeNull()
     })
   })
 })
