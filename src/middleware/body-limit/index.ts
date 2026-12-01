@@ -90,6 +90,7 @@ export const bodyLimit = (options: BodyLimitOptions): MiddlewareHandler => {
       const offset = size
       size += value.length
       if (size > maxSize) {
+        rawReader.releaseLock()
         return onError(c)
       }
       if (size > buffer.length) {
@@ -100,7 +101,25 @@ export const bodyLimit = (options: BodyLimitOptions): MiddlewareHandler => {
       buffer.set(value, offset)
     }
 
-    c.req.raw = new Request(c.req.raw, { body: buffer.subarray(0, size) })
+    // The original stream is fully consumed: release the reader so the old
+    // handle does not keep its lock while the rebuilt request is handled.
+    rawReader.releaseLock()
+
+    // The grown backing buffer may be larger than the actual body. Copying to
+    // an exact-sized buffer lets the oversized one be reclaimed, so a large
+    // body never lingers in memory beyond the bytes that were actually sent.
+    const body = buffer.length === size ? buffer : buffer.slice(0, size)
+
+    // Swap the body and its framing headers in one step: the in-memory body is
+    // not chunked, so any inherited Transfer-Encoding must be dropped and the
+    // Content-Length must reflect the real byte count. Other headers (e.g.
+    // Content-Type and form fields) are carried over untouched.
+    const headers = new Headers(c.req.raw.headers)
+    headers.delete('transfer-encoding')
+    headers.delete('content-length')
+    headers.set('content-length', String(size))
+
+    c.req.raw = new Request(c.req.raw, { headers, body })
 
     return next()
   }

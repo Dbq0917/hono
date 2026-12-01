@@ -109,6 +109,7 @@ describe('Body Limit Middleware', () => {
         const stream = new ReadableStream()
         vi.spyOn(stream, 'getReader').mockReturnValue({
           read: readSpy,
+          releaseLock: vi.fn(),
         } as unknown as ReadableStreamDefaultReader)
         const res = await app.request('/body-limit-15byte', buildRequestInit({ body: stream }))
 
@@ -286,6 +287,104 @@ describe('Body Limit Middleware', () => {
       const res = await app.request('/swallow-error', buildOversizedRequestInit())
       expect(res.status).toBe(413)
       expect(handler).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('rebuilt request headers and repeated reads', () => {
+    const formData = new FormData()
+    formData.append('field', 'value')
+    formData.append(
+      'blob',
+      new Blob(['x'.repeat(200 * 1024)], { type: 'application/octet-stream' })
+    )
+
+    let originalStream: ReadableStream
+
+    const buildChunkedFormRequest = async (): Promise<Request> => {
+      const prepared = new Request('http://localhost/upload', { method: 'POST', body: formData })
+      const bytes = new Uint8Array(await prepared.arrayBuffer())
+      originalStream = new ReadableStream({
+        start(controller) {
+          const chunkSize = 200 * 1024
+          for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+            controller.enqueue(bytes.subarray(offset, offset + chunkSize))
+          }
+          controller.close()
+        },
+      })
+      return new Request('http://localhost/upload', {
+        method: 'POST',
+        headers: {
+          'Transfer-Encoding': 'chunked',
+          'Content-Type': prepared.headers.get('Content-Type') as string,
+        },
+        body: originalStream,
+        duplex: 'half',
+      } as RequestInit)
+    }
+
+    let app: Hono
+    let result: {
+      transferEncoding: string | null
+      contentLength: string | null
+      contentType: string | null
+      bodyLocked: boolean
+      oldStreamLocked: boolean
+      accessLogRead: string
+      firstRead: string
+      secondRead: string
+      parsedField: string
+      parsedBlobSize: number
+    }
+
+    beforeEach(async () => {
+      app = new Hono()
+      app.use('*', bodyLimit({ maxSize: 1024 * 1024 }))
+      app.post('/upload', async (c) => {
+        // An outer access log takes its own independent read of the raw body.
+        const accessLogRead = await c.req.raw.clone().text()
+        const bodyLocked = c.req.raw.body?.locked ?? false
+        const oldStreamLocked = originalStream.locked
+        const firstRead = await c.req.text()
+        // The body must remain readable a second time through the request API.
+        const secondRead = await c.req.text()
+        const body = await c.req.parseBody()
+        result = {
+          transferEncoding: c.req.raw.headers.get('transfer-encoding'),
+          contentLength: c.req.raw.headers.get('content-length'),
+          contentType: c.req.raw.headers.get('content-type'),
+          bodyLocked,
+          oldStreamLocked,
+          accessLogRead,
+          firstRead,
+          secondRead,
+          parsedField: body.field as string,
+          parsedBlobSize: (body.blob as File).size,
+        }
+        return c.text('ok')
+      })
+
+      const res = await app.request(await buildChunkedFormRequest())
+      expect(res.status).toBe(200)
+    })
+
+    it('rewrites the framing headers of the rebuilt request', () => {
+      expect(result.transferEncoding).toBeNull()
+      expect(result.contentLength).toBe(String(new TextEncoder().encode(result.firstRead).length))
+      expect(result.contentType).toMatch(/^multipart\/form-data; boundary=/)
+    })
+
+    it('leaves the rebuilt stream unlocked and keeps the body repeatable', () => {
+      expect(result.bodyLocked).toBe(false)
+      expect(result.oldStreamLocked).toBe(false)
+      expect(result.accessLogRead).toBe(result.firstRead)
+    })
+
+    it('preserves the form type, fields and file after rebuilding', () => {
+      expect(result.secondRead).toBe(result.firstRead)
+      expect(result.firstRead.length).toBeGreaterThan(200 * 1024)
+      expect(result.parsedField).toBe('value')
+      expect(result.parsedBlobSize).toBe(200 * 1024)
     })
   })
 })
